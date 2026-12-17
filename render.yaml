@@ -4,7 +4,7 @@ services:
     runtime: python
     plan: free
     region: singapore
-    buildCommand: ""
+    buildCommand: python -m py_compile main.py
     startCommand: python main.py
     healthCheckPath: /healthz
     envVars:
