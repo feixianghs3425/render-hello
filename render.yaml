@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: render-hello
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: ""
+    startCommand: python main.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.0
