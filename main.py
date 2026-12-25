@@ -118,8 +118,27 @@ def resolve_reference_id(params):
     return (default or None), None
 
 
+def fish_client():
+    """Official Fish Audio Python SDK client (fish-audio-sdk)."""
+    from fishaudio import FishAudio
+
+    return FishAudio(
+        api_key=os.environ["FISH_AUDIO_API_KEY"].strip(),
+        base_url=FISH_API_BASE,
+        timeout=120.0,
+    )
+
+
+def fish_error(exc):
+    status = getattr(exc, "status_code", None) or 502
+    body = json.dumps(
+        {"error": f"fish audio error: {exc}"}, ensure_ascii=False
+    ).encode("utf-8")
+    return int(status), "application/json", body
+
+
 def fish_tts(params):
-    """Forward a TTS request to Fish Audio. Returns (status, content_type, data)."""
+    """Synthesize speech via the official SDK. Returns (status, content_type, data)."""
     text = str(params.get("text") or "").strip()
     if not text:
         return 400, "application/json", b'{"error": "text is required"}'
@@ -130,77 +149,117 @@ def fish_tts(params):
     if fmt not in AUDIO_CONTENT_TYPES:
         return 400, "application/json", b'{"error": "format must be mp3, wav, opus or pcm"}'
 
-    payload = {"text": text, "format": fmt, "normalize": True}
     reference_id, voice_error = resolve_reference_id(params)
     if voice_error:
         body = json.dumps({"error": voice_error}, ensure_ascii=False).encode("utf-8")
         return 400, "application/json", body
-    if reference_id:
-        payload["reference_id"] = reference_id
-    if fmt == "mp3":
-        try:
-            payload["mp3_bitrate"] = int(params.get("mp3_bitrate") or 128)
-        except (TypeError, ValueError):
-            return 400, "application/json", b'{"error": "mp3_bitrate must be a number"}'
-    prosody = {}
-    if params.get("speed") is not None:
-        try:
-            prosody["speed"] = float(params["speed"])
-        except (TypeError, ValueError):
-            return 400, "application/json", b'{"error": "speed must be a number"}'
-    if params.get("volume") is not None:
-        try:
-            prosody["volume"] = float(params["volume"])
-        except (TypeError, ValueError):
-            return 400, "application/json", b'{"error": "volume must be a number"}'
-    if prosody:
-        payload["prosody"] = prosody
-    if params.get("latency"):
-        payload["latency"] = str(params["latency"])
+
+    try:
+        speed = float(params["speed"]) if params.get("speed") is not None else None
+        volume = float(params["volume"]) if params.get("volume") is not None else None
+        mp3_bitrate = int(params.get("mp3_bitrate") or 128)
+    except (TypeError, ValueError):
+        return 400, "application/json", b'{"error": "speed/volume/mp3_bitrate must be numbers"}'
 
     model = str(params.get("model") or os.environ.get("FISH_MODEL", "").strip() or "s3-pro")
-    request = urllib.request.Request(
-        FISH_API_BASE + "/v1/tts",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {os.environ['FISH_AUDIO_API_KEY'].strip()}",
-            "Content-Type": "application/json",
-            "model": model,
-        },
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            data = response.read()
-            content_type = response.headers.get_content_type() or AUDIO_CONTENT_TYPES[fmt]
-            if content_type in ("application/json", "text/html"):
-                content_type = AUDIO_CONTENT_TYPES[fmt]
-            return response.status, content_type, data
-    except urllib.error.HTTPError as exc:
-        return exc.code, "application/json", exc.read() or b'{"error": "fish audio error"}'
+        from fishaudio.types import Prosody, TTSConfig
+
+        config = TTSConfig(
+            format=fmt,
+            mp3_bitrate=mp3_bitrate,
+            normalize=True,
+            prosody=Prosody(speed=speed or 1.0, volume=volume or 0.0)
+            if (speed is not None or volume is not None)
+            else None,
+        )
+        audio = fish_client().tts.convert(
+            text=text,
+            reference_id=reference_id,
+            format=fmt,
+            latency=params.get("latency") or None,
+            speed=speed,
+            language=params.get("language") or None,
+            config=config,
+            model=model,
+        )
+    except ImportError:
+        return 503, "application/json", b'{"error": "fish-audio-sdk not installed on server"}'
     except Exception as exc:
-        body = json.dumps({"error": f"fish audio request failed: {exc}"}).encode("utf-8")
-        return 502, "application/json", body
+        return fish_error(exc)
+    return 200, AUDIO_CONTENT_TYPES[fmt], audio
 
 
-def fish_models(query):
-    """Forward a voice-model list request to Fish Audio."""
-    url = FISH_API_BASE + "/model"
-    if query:
-        url += "?" + query
-    request = urllib.request.Request(
-        url,
-        headers={"Authorization": f"Bearer {os.environ['FISH_AUDIO_API_KEY'].strip()}"},
-        method="GET",
-    )
+def trim_voice(voice):
+    """Keep only the fields callers need from a Fish Audio voice model."""
+    samples = getattr(voice, "samples", None) or []
+    return {
+        "id": voice.id,
+        "title": voice.title,
+        "description": (voice.description or "")[:200],
+        "languages": voice.languages,
+        "tags": voice.tags,
+        "visibility": voice.visibility,
+        "state": voice.state,
+        "author": voice.author.nickname if voice.author else None,
+        "sample_audio": samples[0].audio if samples else None,
+        "task_count": voice.task_count,
+    }
+
+
+def fish_voices(params):
+    """List voices, or fetch one voice by model_id, via the official SDK.
+
+    List params follow the official voices.list(): title, language, tags,
+    self_only, author_id, title_language, sort_by, page_size, page_number.
+    Passing model_id (or id / reference_id) returns that single voice.
+    """
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status, "application/json", response.read()
-    except urllib.error.HTTPError as exc:
-        return exc.code, "application/json", exc.read() or b'{"error": "fish audio error"}'
+        client = fish_client()
+        model_id = params.get("model_id") or params.get("id") or params.get("reference_id")
+        if model_id:
+            voice = client.voices.get(str(model_id))
+            return 200, "application/json", json.dumps(
+                trim_voice(voice), ensure_ascii=False
+            ).encode("utf-8")
+
+        def as_list(value):
+            if value is None:
+                return None
+            return value if isinstance(value, list) else [value]
+
+        kwargs = {
+            "page_size": max(1, min(int(params.get("page_size") or 10), 100)),
+            "page_number": max(1, int(params.get("page_number") or 1)),
+            "self_only": bool(params.get("self_only", params.get("self", False))),
+        }
+        for key in ("title", "author_id", "sort_by"):
+            if params.get(key):
+                kwargs[key] = str(params[key])
+        for key in ("tags", "language", "title_language"):
+            value = as_list(params.get(key) or params.get("tag" if key == "tags" else key))
+            if value:
+                kwargs[key] = value
+        page = client.voices.list(**kwargs)
+    except ImportError:
+        return 503, "application/json", b'{"error": "fish-audio-sdk not installed on server"}'
+    except (TypeError, ValueError):
+        return 400, "application/json", b'{"error": "page_size/page_number must be numbers"}'
     except Exception as exc:
-        body = json.dumps({"error": f"fish audio request failed: {exc}"}).encode("utf-8")
-        return 502, "application/json", body
+        return fish_error(exc)
+
+    body = {
+        "total": page.total,
+        "total_is_exact": page.total_is_exact,
+        "has_more": page.has_more,
+        "page_size": kwargs["page_size"],
+        "page_number": kwargs["page_number"],
+        "items": [trim_voice(v) for v in page.items],
+    }
+    presets = voice_presets()
+    if presets:
+        body["presets"] = sorted(presets)
+    return 200, "application/json", json.dumps(body, ensure_ascii=False).encode("utf-8")
 
 
 FISH_DOCS_HTML = """<!DOCTYPE html>
@@ -222,7 +281,7 @@ h2{margin-top:36px}
 </head>
 <body>
 <h1>Fish Audio 转发接口使用说明</h1>
-<p>本服务把请求转发到 Fish Audio 官方 API 做语音合成。所有接口都是 <strong>POST</strong>，
+<p>本服务用官方 Python SDK（fish-audio-sdk）转发 Fish Audio 做语音合成。所有接口都是 <strong>POST</strong>，
 请求头带 <code>X-API-Key: 你的PROXY_API_KEY</code>（或 <code>Authorization: Bearer 你的PROXY_API_KEY</code>）。</p>
 
 <h2>1. 语音合成 POST /fish/tts</h2>
@@ -268,22 +327,37 @@ resp = requests.post(
 resp.raise_for_status()
 open("out.mp3", "wb").write(resp.content)</code></pre>
 
-<h2>2. 预置音色列表 POST /fish/voices</h2>
-<p>返回服务器预置的音色类型名、默认音色和默认模型。请求体可为空 <code>{}</code>。</p>
-<pre><code>curl -X POST https://feixianghs.new.cd/fish/voices \\
-  -H "Content-Type: application/json" \\
-  -H "X-API-Key: 你的PROXY_API_KEY" -d '{}'</code></pre>
-<p>预置音色在服务器环境变量 <code>FISH_VOICES</code> 里配置，格式
-<code>{"女声": "音色ID", "男声": "音色ID"}</code>，之后请求里写
-<code>"voice": "女声"</code> 即可。</p>
+<h2>2. 音色列表 / 单个音色 POST /fish/voices</h2>
+<p>对应官方 SDK 的 <code>client.voices.list()</code> / <code>client.voices.get()</code>，
+返回字段已精简（id、title、description、languages、tags、visibility、state、author、sample_audio、task_count）。</p>
+<table>
+<tr><th>参数</th><th>说明</th></tr>
+<tr><td><code>model_id</code></td><td>传音色模型 ID 时只返回这一个音色（也可用 id / reference_id）</td></tr>
+<tr><td><code>title</code></td><td>按名称/描述/标签搜索</td></tr>
+<tr><td><code>language</code></td><td>语言过滤，如 "zh" 或 ["zh","en"]</td></tr>
+<tr><td><code>tags</code></td><td>标签过滤，如 ["female","narration"]</td></tr>
+<tr><td><code>self_only</code></td><td>true 时只查自己账号的音色，默认查公开音色库</td></tr>
+<tr><td><code>author_id</code> / <code>title_language</code></td><td>作者 / 标题语言过滤</td></tr>
+<tr><td><code>sort_by</code></td><td>score（默认搜索排序）/ task_count / created_at</td></tr>
+<tr><td><code>page_size</code> / <code>page_number</code></td><td>分页，默认 10 / 1，page_size 最大 100</td></tr>
+</table>
+<pre><code># 搜中文女声音色
+curl -X POST https://feixianghs.new.cd/fish/voices \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: 你的PROXY_API_KEY" \
+  -d '{"language": "zh", "tags": ["female"], "page_size": 10}'
+
+# 查单个音色模型
+curl -X POST https://feixianghs.new.cd/fish/voices \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: 你的PROXY_API_KEY" \
+  -d '{"model_id": "音色模型ID"}'</code></pre>
+<p>服务器预置音色名在环境变量 <code>FISH_VOICES</code> 里配置，格式
+<code>{"女声": "音色ID", "男声": "音色ID"}</code>，合成时写 <code>"voice": "女声"</code> 即可；
+列表响应里会带 <code>presets</code> 显示已配置的名字。</p>
 
 <h2>3. 音色模型列表 POST /fish/models</h2>
-<p>转发 Fish Audio 音色库列表，用来查 reference_id。请求体可带
-<code>page_size</code>、<code>page_number</code>、<code>title</code> 等筛选参数。</p>
-<pre><code>curl -X POST https://feixianghs.new.cd/fish/models \\
-  -H "Content-Type: application/json" \\
-  -H "X-API-Key: 你的PROXY_API_KEY" \\
-  -d '{"page_size": 10}'</code></pre>
+<p>与 /fish/voices 相同（官方 API 里音色本身就是 model），参数和精简返回一致。</p>
 
 <h2>错误返回</h2>
 <table>
@@ -359,17 +433,10 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/fish/tts":
             status, content_type, data = fish_tts(params)
             self.send_bytes(status, content_type, data)
-        elif parsed.path == "/fish/voices":
-            self.send_json(200, {
-                "voices": sorted(voice_presets()),
-                "default_voice": os.environ.get("FISH_REFERENCE_ID", "").strip() or None,
-                "default_model": os.environ.get("FISH_MODEL", "").strip() or "s3-pro",
-            })
         else:
-            query = urllib.parse.urlencode(
-                {k: v for k, v in params.items() if v is not None}
-            )
-            status, content_type, data = fish_models(query)
+            # /fish/voices and /fish/models: official voice-model list/detail,
+            # trimmed to the fields callers need.
+            status, content_type, data = fish_voices(params)
             self.send_bytes(status, content_type, data)
 
     def do_OPTIONS(self):

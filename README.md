@@ -10,14 +10,14 @@ deployed as a separate Render service.
 - `GET /visits` — Turso-backed counter (needs `TURSO_DATABASE_URL` / `TURSO_AUTH_TOKEN`).
 - `GET /fish/docs` — Fish Audio proxy usage documentation (HTML, Chinese).
 - `POST /fish/tts` — Fish Audio text-to-speech proxy. Returns audio bytes.
-- `POST /fish/voices` — preset voice types configured on the server.
-- `POST /fish/models` — Fish Audio voice model list proxy.
+- `POST /fish/voices` — voice list (official `voices.list` filters: title, language, tags, self_only, sort_by, page_size, page_number) or single voice by `model_id`; response trimmed.
+- `POST /fish/models` — same trimmed voice-model list (in the official API a voice is a model).
 
 Full usage documentation: https://feixianghs.new.cd/fish/docs
 
 ## Fish Audio proxy
 
-All Fish endpoints are POST with header `X-API-Key: <PROXY_API_KEY>`
+Backend uses the official Python SDK (`fish-audio-sdk`). All Fish endpoints are POST with header `X-API-Key: <PROXY_API_KEY>`
 (or `Authorization: Bearer <PROXY_API_KEY>`).
 
 Required environment variables (set in the Render dashboard, never in code):
