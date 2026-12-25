@@ -83,6 +83,41 @@ def fish_config_error():
     return None
 
 
+def voice_presets():
+    """Named voice types from FISH_VOICES env, e.g. {"female": "<reference_id>"}."""
+    raw = os.environ.get("FISH_VOICES", "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items() if v}
+
+
+def resolve_reference_id(params):
+    """Resolve voice selection. Returns (reference_id, error_message)."""
+    if params.get("reference_id"):
+        return str(params["reference_id"]), None
+    voice = params.get("voice") or params.get("voice_type")
+    if voice:
+        voice = str(voice).strip()
+        presets = voice_presets()
+        if voice in presets:
+            return presets[voice], None
+        # A raw Fish Audio voice model id is a 32-char hex string.
+        if len(voice) == 32 and all(c in "0123456789abcdefABCDEF" for c in voice):
+            return voice, None
+        if presets:
+            names = ", ".join(sorted(presets))
+            return None, f"unknown voice type '{voice}'; available: {names}, or pass reference_id"
+        return voice, None
+    default = os.environ.get("FISH_REFERENCE_ID", "").strip()
+    return (default or None), None
+
+
 def fish_tts(params):
     """Forward a TTS request to Fish Audio. Returns (status, content_type, data)."""
     text = str(params.get("text") or "").strip()
@@ -96,7 +131,10 @@ def fish_tts(params):
         return 400, "application/json", b'{"error": "format must be mp3, wav, opus or pcm"}'
 
     payload = {"text": text, "format": fmt, "normalize": True}
-    reference_id = params.get("reference_id") or os.environ.get("FISH_REFERENCE_ID", "").strip()
+    reference_id, voice_error = resolve_reference_id(params)
+    if voice_error:
+        body = json.dumps({"error": voice_error}, ensure_ascii=False).encode("utf-8")
+        return 400, "application/json", body
     if reference_id:
         payload["reference_id"] = reference_id
     if fmt == "mp3":
@@ -165,6 +203,102 @@ def fish_models(query):
         return 502, "application/json", body
 
 
+FISH_DOCS_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fish Audio 转发接口使用说明</title>
+<style>
+body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:820px;margin:40px auto;padding:0 20px;line-height:1.7;color:#222}
+code{background:#f2f2f2;padding:2px 6px;border-radius:4px}
+pre{background:#1e1e1e;color:#e8e8e8;padding:16px;border-radius:8px;overflow-x:auto}
+pre code{background:none;color:inherit;padding:0}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ddd;padding:8px 10px;text-align:left;vertical-align:top}
+th{background:#f7f7f7}
+h2{margin-top:36px}
+</style>
+</head>
+<body>
+<h1>Fish Audio 转发接口使用说明</h1>
+<p>本服务把请求转发到 Fish Audio 官方 API 做语音合成。所有接口都是 <strong>POST</strong>，
+请求头带 <code>X-API-Key: 你的PROXY_API_KEY</code>（或 <code>Authorization: Bearer 你的PROXY_API_KEY</code>）。</p>
+
+<h2>1. 语音合成 POST /fish/tts</h2>
+<p>请求体 JSON，成功时直接返回音频文件（默认 mp3）。</p>
+<table>
+<tr><th>参数</th><th>必填</th><th>说明</th></tr>
+<tr><td><code>text</code></td><td>是</td><td>要合成的文本，最长 5000 字</td></tr>
+<tr><td><code>voice</code> / <code>voice_type</code></td><td>否</td><td>音色类型：填预置音色名（见 /fish/voices），或直接填 Fish Audio 音色模型 ID</td></tr>
+<tr><td><code>reference_id</code></td><td>否</td><td>Fish Audio 音色模型 ID，优先级高于 voice</td></tr>
+<tr><td><code>model</code></td><td>否</td><td>合成模型，默认 s3-pro</td></tr>
+<tr><td><code>format</code></td><td>否</td><td>mp3（默认）/ wav / opus / pcm</td></tr>
+<tr><td><code>mp3_bitrate</code></td><td>否</td><td>64 / 128（默认）/ 192</td></tr>
+<tr><td><code>speed</code></td><td>否</td><td>语速，如 1.2</td></tr>
+<tr><td><code>volume</code></td><td>否</td><td>音量增益，如 0 / -5 / 5</td></tr>
+<tr><td><code>latency</code></td><td>否</td><td>normal / balanced / low</td></tr>
+</table>
+
+<h3>curl 示例</h3>
+<pre><code>curl -X POST https://feixianghs.new.cd/fish/tts \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: 你的PROXY_API_KEY" \\
+  -d '{"text": "你好，世界", "voice": "音色名或音色ID", "format": "mp3"}' \\
+  --output out.mp3</code></pre>
+
+<h3>JavaScript 示例</h3>
+<pre><code>const res = await fetch("https://feixianghs.new.cd/fish/tts", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "X-API-Key": "你的PROXY_API_KEY" },
+  body: JSON.stringify({ text: "你好，世界", voice: "音色名或音色ID" }),
+});
+const blob = await res.blob();
+new Audio(URL.createObjectURL(blob)).play();</code></pre>
+
+<h3>Python 示例</h3>
+<pre><code>import requests
+
+resp = requests.post(
+    "https://feixianghs.new.cd/fish/tts",
+    headers={"X-API-Key": "你的PROXY_API_KEY"},
+    json={"text": "你好，世界", "voice": "音色名或音色ID"},
+    timeout=120,
+)
+resp.raise_for_status()
+open("out.mp3", "wb").write(resp.content)</code></pre>
+
+<h2>2. 预置音色列表 POST /fish/voices</h2>
+<p>返回服务器预置的音色类型名、默认音色和默认模型。请求体可为空 <code>{}</code>。</p>
+<pre><code>curl -X POST https://feixianghs.new.cd/fish/voices \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: 你的PROXY_API_KEY" -d '{}'</code></pre>
+<p>预置音色在服务器环境变量 <code>FISH_VOICES</code> 里配置，格式
+<code>{"女声": "音色ID", "男声": "音色ID"}</code>，之后请求里写
+<code>"voice": "女声"</code> 即可。</p>
+
+<h2>3. 音色模型列表 POST /fish/models</h2>
+<p>转发 Fish Audio 音色库列表，用来查 reference_id。请求体可带
+<code>page_size</code>、<code>page_number</code>、<code>title</code> 等筛选参数。</p>
+<pre><code>curl -X POST https://feixianghs.new.cd/fish/models \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: 你的PROXY_API_KEY" \\
+  -d '{"page_size": 10}'</code></pre>
+
+<h2>错误返回</h2>
+<table>
+<tr><th>状态码</th><th>含义</th></tr>
+<tr><td>400</td><td>参数错误，如 text 为空、voice 音色名不存在</td></tr>
+<tr><td>401</td><td>X-API-Key 不对或没带</td></tr>
+<tr><td>405</td><td>用了 GET，请改 POST</td></tr>
+<tr><td>503</td><td>服务器还没配置 Fish Audio 密钥</td></tr>
+<tr><td>其他</td><td>Fish Audio 上游返回的错误，原样透传</td></tr>
+</table>
+</body>
+</html>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -177,7 +311,7 @@ class Handler(BaseHTTPRequestHandler):
                 "message": "Hello from Render!",
                 "service": "render-hello",
                 "time_utc": datetime.now(timezone.utc).isoformat(),
-                "endpoints": ["/healthz", "/visits", "/fish/tts", "/fish/models"],
+                "endpoints": ["/healthz", "/visits", "/fish/docs", "POST /fish/tts", "POST /fish/voices", "POST /fish/models"],
             })
         elif path == "/visits":
             try:
@@ -192,39 +326,51 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             self.send_json(200, {"visits": count, "database": "turso"})
-        elif path == "/fish/tts":
-            params = {key: values[0] for key, values in query.items()}
-            self.handle_fish_tts(params, query)
-        elif path == "/fish/models":
-            if not self.check_fish_auth(query):
-                return
-            status, content_type, data = fish_models(parsed.query)
-            self.send_bytes(status, content_type, data)
+        elif path in ("/fish", "/fish/docs"):
+            self.send_bytes(200, "text/html; charset=utf-8", FISH_DOCS_HTML.encode("utf-8"))
+        elif path in ("/fish/tts", "/fish/voices", "/fish/models"):
+            self.send_json(405, {"error": "use POST, see /fish/docs"})
         else:
             self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path != "/fish/tts":
+        if parsed.path not in ("/fish/tts", "/fish/voices", "/fish/models"):
             self.send_json(404, {"error": "not found"})
             return
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
-        if length <= 0 or length > 1024 * 1024:
-            self.send_json(400, {"error": "JSON body required (max 1 MB)"})
+        if length < 0 or length > 1024 * 1024:
+            self.send_json(400, {"error": "JSON body too large (max 1 MB)"})
             return
+        raw = self.rfile.read(length) if length else b"{}"
         try:
-            params = json.loads(self.rfile.read(length).decode("utf-8"))
+            params = json.loads(raw.decode("utf-8") or "{}")
         except Exception:
             self.send_json(400, {"error": "invalid JSON body"})
             return
         if not isinstance(params, dict):
             self.send_json(400, {"error": "JSON object body required"})
             return
-        query = urllib.parse.parse_qs(parsed.query)
-        self.handle_fish_tts(params, query)
+        if not self.check_fish_auth():
+            return
+        if parsed.path == "/fish/tts":
+            status, content_type, data = fish_tts(params)
+            self.send_bytes(status, content_type, data)
+        elif parsed.path == "/fish/voices":
+            self.send_json(200, {
+                "voices": sorted(voice_presets()),
+                "default_voice": os.environ.get("FISH_REFERENCE_ID", "").strip() or None,
+                "default_model": os.environ.get("FISH_MODEL", "").strip() or "s3-pro",
+            })
+        else:
+            query = urllib.parse.urlencode(
+                {k: v for k, v in params.items() if v is not None}
+            )
+            status, content_type, data = fish_models(query)
+            self.send_bytes(status, content_type, data)
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -232,7 +378,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def check_fish_auth(self, query):
+    def check_fish_auth(self):
         error = fish_config_error()
         if error:
             self.send_json(503, {"error": error})
@@ -241,18 +387,11 @@ class Handler(BaseHTTPRequestHandler):
         provided = (
             self.headers.get("X-API-Key", "").strip()
             or self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-            or (query.get("key") or [""])[0]
         )
         if not provided or not hmac.compare_digest(provided, expected):
             self.send_json(401, {"error": "invalid or missing proxy API key"})
             return False
         return True
-
-    def handle_fish_tts(self, params, query):
-        if not self.check_fish_auth(query):
-            return
-        status, content_type, data = fish_tts(params)
-        self.send_bytes(status, content_type, data)
 
     def send_cors_headers(self):
         self.send_header("Access-Control-Allow-Origin", "*")

@@ -8,40 +8,44 @@ deployed as a separate Render service.
 - `GET /` — JSON hello message with the current UTC time.
 - `GET /healthz` — `{"status": "ok"}`.
 - `GET /visits` — Turso-backed counter (needs `TURSO_DATABASE_URL` / `TURSO_AUTH_TOKEN`).
-- `GET|POST /fish/tts` — Fish Audio text-to-speech proxy. Returns audio bytes.
-- `GET /fish/models` — Fish Audio voice model list proxy.
+- `GET /fish/docs` — Fish Audio proxy usage documentation (HTML, Chinese).
+- `POST /fish/tts` — Fish Audio text-to-speech proxy. Returns audio bytes.
+- `POST /fish/voices` — preset voice types configured on the server.
+- `POST /fish/models` — Fish Audio voice model list proxy.
+
+Full usage documentation: https://feixianghs.new.cd/fish/docs
 
 ## Fish Audio proxy
+
+All Fish endpoints are POST with header `X-API-Key: <PROXY_API_KEY>`
+(or `Authorization: Bearer <PROXY_API_KEY>`).
 
 Required environment variables (set in the Render dashboard, never in code):
 
 - `FISH_AUDIO_API_KEY` — your Fish Audio API key.
-- `PROXY_API_KEY` — a password you invent; callers must send it as the
-  `X-API-Key` header, `Authorization: Bearer ...`, or `?key=...`.
+- `PROXY_API_KEY` — a password you invent; callers must send it in the header.
   This stops strangers from spending your Fish Audio credits via the public domain.
 
 Optional:
 
-- `FISH_MODEL` — default model header, defaults to `s3-pro`
-  (per-request `model` overrides it).
-- `FISH_REFERENCE_ID` — default voice model id
-  (per-request `reference_id` overrides it).
+- `FISH_MODEL` — default model, defaults to `s3-pro` (per-request `model` overrides).
+- `FISH_REFERENCE_ID` — default voice model id.
+- `FISH_VOICES` — preset voice types as JSON, e.g.
+  `{"female": "<reference_id>", "male": "<reference_id>"}`.
+  Callers then pass `"voice": "female"` (or `"voice_type": "female"`).
 
-Examples:
+Example:
 
 ```bash
-# POST JSON
 curl -X POST https://feixianghs.new.cd/fish/tts \
   -H "Content-Type: application/json" \
   -H "X-API-Key: YOUR_PROXY_API_KEY" \
-  -d '{"text": "你好，世界", "reference_id": "VOICE_ID", "format": "mp3"}' \
+  -d '{"text": "你好，世界", "voice": "female", "format": "mp3"}' \
   --output out.mp3
-
-# GET (handy for a browser <audio> tag)
-# https://feixianghs.new.cd/fish/tts?text=你好&key=YOUR_PROXY_API_KEY
 ```
 
-TTS parameters: `text` (required, max 5000 chars), `reference_id`, `model`,
+TTS parameters: `text` (required, max 5000 chars), `voice` / `voice_type`
+(preset name or voice model id), `reference_id`, `model`,
 `format` (`mp3`/`wav`/`opus`/`pcm`), `mp3_bitrate`, `speed`, `volume`, `latency`.
 
 Run locally:
@@ -51,3 +55,4 @@ PORT=10000 python main.py
 ```
 
 Deploy on Render as a Python web service with start command `python main.py`.
+Note: GitHub auto-deploy is not linked; trigger deploys manually.
