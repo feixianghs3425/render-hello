@@ -44,9 +44,16 @@ curl -X POST https://feixianghs.new.cd/fish/tts \
   --output out.mp3
 ```
 
-TTS parameters: `text` (required, max 5000 chars), `voice` / `voice_type`
-(preset name or voice model id), `reference_id`, `model`,
-`format` (`mp3`/`wav`/`opus`/`pcm`), `mp3_bitrate`, `speed`, `volume`, `latency`.
+All parameters go in the JSON body; unknown fields return 400 with the allowed list.
+TTS body: `text` (required), `voice`/`voice_type`, `reference_id` (string or list
+for multi-speaker), `references` (instant cloning, base64 audio), `model`, `format`,
+`sample_rate`, `mp3_bitrate`, `opus_bitrate`, `normalize`, `language`, `latency`,
+`speed`, `volume`, `normalize_loudness`, `prosody`, `chunk_length`, `min_chunk_length`,
+`top_p`, `temperature`, `max_new_tokens`, `repetition_penalty`,
+`condition_on_previous_chunks`, `early_stop_threshold`, or nested `config`.
+Voices body: `model_id` for one voice, or list filters `title`, `language`, `tags`,
+`self_only`, `author_id`, `title_language`, `visibility`, `licensed`, `source`,
+`sort_by`, `page_size`, `page_number`. Full docs at /fish/docs.
 
 Run locally:
 
