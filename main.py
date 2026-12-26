@@ -163,12 +163,11 @@ def unknown_fields(params, allowed):
     return 400, "application/json", body
 
 
-def fish_tts(params):
-    """Synthesize speech via the official SDK. All params come from the JSON body."""
+def prepare_tts(params):
+    """Validate TTS body params. Returns (kwargs, format) or an error tuple."""
     bad = unknown_fields(params, TTS_FIELDS)
     if bad:
         return bad
-    # Nested config object is merged under top-level fields.
     merged = {}
     if isinstance(params.get("config"), dict):
         merged.update(params["config"])
@@ -188,18 +187,15 @@ def fish_tts(params):
     if fmt not in AUDIO_CONTENT_TYPES:
         return 400, "application/json", b'{"error": "format must be mp3, wav, opus or pcm"}'
 
-    # reference_id may be a list for multi-speaker dialogue.
     raw_ref = params.get("reference_id")
     if isinstance(raw_ref, list):
-        reference_id = [str(r) for r in raw_ref]
-        voice_error = None
+        reference_id, voice_error = [str(r) for r in raw_ref], None
     else:
         reference_id, voice_error = resolve_reference_id(params)
     if voice_error:
         body = json.dumps({"error": voice_error}, ensure_ascii=False).encode("utf-8")
         return 400, "application/json", body
 
-    # Instant voice cloning references: [{audio_base64, text}, ...]
     references = None
     if params.get("references"):
         import base64
@@ -214,6 +210,8 @@ def fish_tts(params):
                 )
                 for item in params["references"]
             ]
+        except ImportError:
+            return 503, "application/json", b'{"error": "fish-audio-sdk not installed on server"}'
         except Exception as exc:
             body = json.dumps(
                 {"error": f"invalid references (need audio_base64 + text): {exc}"},
@@ -227,7 +225,6 @@ def fish_tts(params):
     normalize_loudness = params.get(
         "normalize_loudness", prosody_in.get("normalize_loudness")
     )
-
     model = str(params.get("model") or os.environ.get("FISH_MODEL", "").strip() or "s3-pro")
     try:
         from fishaudio.types import Prosody, TTSConfig
@@ -248,28 +245,227 @@ def fish_tts(params):
                 normalize_loudness=normalize_loudness,
             )
         config = TTSConfig(**config_kwargs)
-        audio = fish_client().tts.convert(
-            text=text,
-            reference_id=reference_id,
-            references=references,
-            format=fmt,
-            latency=params.get("latency") or None,
-            speed=float(speed) if speed is not None else None,
-            language=params.get("language") or None,
-            config=config,
-            model=model,
-        )
     except ImportError:
         return 503, "application/json", b'{"error": "fish-audio-sdk not installed on server"}'
     except Exception as exc:
-        # SDK/pydantic validation errors are caller errors.
-        if exc.__class__.__name__ in ("ValidationError", "ValueError", "TypeError"):
-            body = json.dumps(
-                {"error": f"invalid parameters: {exc}"}, ensure_ascii=False
-            ).encode("utf-8")
-            return 400, "application/json", body
-        return fish_error(exc)
+        body = json.dumps(
+            {"error": f"invalid parameters: {exc}"}, ensure_ascii=False
+        ).encode("utf-8")
+        return 400, "application/json", body
+
+    kwargs = {
+        "text": text,
+        "reference_id": reference_id,
+        "references": references,
+        "format": fmt,
+        "latency": params.get("latency") or None,
+        "speed": float(speed) if speed is not None else None,
+        "language": params.get("language") or None,
+        "config": config,
+        "model": model,
+    }
+    return kwargs, fmt
+
+
+def _tts_error(exc):
+    if exc.__class__.__name__ in ("ValidationError", "ValueError", "TypeError"):
+        body = json.dumps(
+            {"error": f"invalid parameters: {exc}"}, ensure_ascii=False
+        ).encode("utf-8")
+        return 400, "application/json", body
+    return fish_error(exc)
+
+
+def fish_tts(params):
+    """Synthesize speech via the official SDK. All params from the JSON body."""
+    prepared = prepare_tts(params)
+    if len(prepared) == 3:
+        return prepared
+    kwargs, fmt = prepared
+    try:
+        audio = fish_client().tts.convert(**kwargs)
+    except ImportError:
+        return 503, "application/json", b'{"error": "fish-audio-sdk not installed on server"}'
+    except Exception as exc:
+        return _tts_error(exc)
     return 200, AUDIO_CONTENT_TYPES[fmt], audio
+
+
+def fish_tts_timestamps(params):
+    """Synthesize with word timestamps. Returns JSON with audio_base64."""
+    import base64
+
+    prepared = prepare_tts(params)
+    if len(prepared) == 3:
+        return prepared
+    kwargs, fmt = prepared
+    try:
+        result = fish_client().tts.convert_with_timestamps(**kwargs)
+    except ImportError:
+        return 503, "application/json", b'{"error": "fish-audio-sdk not installed on server"}'
+    except Exception as exc:
+        return _tts_error(exc)
+    body = {
+        "format": fmt,
+        "duration": result.duration,
+        "segments": [s.model_dump() for s in result.segments],
+        "audio_base64": base64.b64encode(result.audio).decode("ascii"),
+    }
+    return 200, "application/json", json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+ASR_FIELDS = {
+    "audio_base64", "language", "include_timestamps", "tag_audio_events",
+    "diarize", "num_speakers", "min_speakers", "max_speakers",
+    "text_format", "verbatim", "keyterms", "model",
+}
+
+
+def fish_asr(params):
+    """Speech to text via the official SDK. Audio as base64 in the body."""
+    import base64
+
+    bad = unknown_fields(params, ASR_FIELDS)
+    if bad:
+        return bad
+    if not params.get("audio_base64"):
+        return 400, "application/json", b'{"error": "audio_base64 is required"}'
+    try:
+        audio = base64.b64decode(params["audio_base64"])
+    except Exception as exc:
+        body = json.dumps(
+            {"error": f"invalid audio_base64: {exc}"}, ensure_ascii=False
+        ).encode("utf-8")
+        return 400, "application/json", body
+    kwargs = {"audio": audio, "model": params.get("model") or "transcribe-2-pro"}
+    for key in ASR_FIELDS - {"audio_base64", "model"}:
+        if params.get(key) is not None:
+            kwargs[key] = params[key]
+    try:
+        result = fish_client().asr.transcribe(**kwargs)
+    except ImportError:
+        return 503, "application/json", b'{"error": "fish-audio-sdk not installed on server"}'
+    except Exception as exc:
+        return _tts_error(exc)
+    body = {
+        "text": result.text,
+        "duration": result.duration,
+        "language": result.language,
+        "language_code": result.language_code,
+        "request_id": result.request_id,
+        "segments": [s.model_dump() for s in result.segments],
+        "speaker_turns": (
+            [t.model_dump() for t in result.speaker_turns]
+            if result.speaker_turns
+            else None
+        ),
+    }
+    return 200, "application/json", json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+VOICE_CREATE_FIELDS = {
+    "title", "voices_base64", "description", "texts", "tags",
+    "cover_image_base64", "visibility", "train_mode", "enhance_audio_quality",
+}
+
+
+def fish_voice_create(params):
+    """Create/clone a voice model from base64 training audio in the body."""
+    import base64
+
+    bad = unknown_fields(params, VOICE_CREATE_FIELDS)
+    if bad:
+        return bad
+    if not params.get("title") or not params.get("voices_base64"):
+        return 400, "application/json", b'{"error": "title and voices_base64 are required"}'
+    try:
+        voices = [base64.b64decode(v) for v in params["voices_base64"]]
+        cover = (
+            base64.b64decode(params["cover_image_base64"])
+            if params.get("cover_image_base64")
+            else None
+        )
+    except Exception as exc:
+        body = json.dumps(
+            {"error": f"invalid base64 audio: {exc}"}, ensure_ascii=False
+        ).encode("utf-8")
+        return 400, "application/json", body
+    kwargs = {"title": str(params["title"]), "voices": voices}
+    for key in ("description", "texts", "tags", "visibility", "train_mode",
+                "enhance_audio_quality"):
+        if params.get(key) is not None:
+            kwargs[key] = params[key]
+    if cover is not None:
+        kwargs["cover_image"] = cover
+    try:
+        voice = fish_client().voices.create(**kwargs)
+    except ImportError:
+        return 503, "application/json", b'{"error": "fish-audio-sdk not installed on server"}'
+    except Exception as exc:
+        return _tts_error(exc)
+    return 200, "application/json", json.dumps(
+        trim_voice(voice), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def fish_account(params):
+    """Credit balance and package info. Body: {check_free_credit?: bool}."""
+    bad = unknown_fields(params, {"check_free_credit"})
+    if bad:
+        return bad
+    try:
+        client = fish_client()
+        credits_kwargs = {}
+        if params.get("check_free_credit") is not None:
+            credits_kwargs["check_free_credit"] = bool(params["check_free_credit"])
+        credits = client.account.get_credits(**credits_kwargs)
+        package = client.account.get_package()
+    except ImportError:
+        return 503, "application/json", b'{"error": "fish-audio-sdk not installed on server"}'
+    except Exception as exc:
+        return _tts_error(exc)
+    body = {
+        "credit": str(credits.credit),
+        "has_free_credit": credits.has_free_credit,
+        "package": {
+            "type": package.type,
+            "total": package.total,
+            "balance": package.balance,
+            "finished_at": (
+                package.finished_at.isoformat() if package.finished_at else None
+            ),
+        },
+    }
+    return 200, "application/json", json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+def fish_status(params):
+    """Proxy configuration status (no secrets, no upstream call)."""
+    bad = unknown_fields(params, set())
+    if bad:
+        return bad
+    try:
+        import fishaudio
+
+        sdk_version = getattr(fishaudio, "__version__", "installed")
+    except ImportError:
+        sdk_version = None
+    body = {
+        "configured": fish_config_error() is None,
+        "sdk": "fish-audio-sdk",
+        "sdk_version": sdk_version,
+        "default_model": os.environ.get("FISH_MODEL", "").strip() or "s3-pro",
+        "default_voice_set": bool(os.environ.get("FISH_REFERENCE_ID", "").strip()),
+        "presets": sorted(voice_presets()),
+        "endpoints": [
+            "POST /fish/tts", "POST /fish/tts/stream",
+            "POST /fish/tts/timestamps", "POST /fish/asr",
+            "POST /fish/voices", "POST /fish/voices/create",
+            "POST /fish/models", "POST /fish/account", "POST /fish/status",
+            "GET /fish/docs",
+        ],
+    }
+    return 200, "application/json", json.dumps(body, ensure_ascii=False).encode("utf-8")
 
 
 def trim_voice(voice):
@@ -448,6 +644,12 @@ h2{margin-top:40px;border-bottom:2px solid #eee;padding-bottom:6px}
 <tr><td><code>POST /fish/tts</code></td><td>语音合成</td><td>音频文件（mp3/wav/opus/pcm）</td></tr>
 <tr><td><code>POST /fish/voices</code></td><td>音色列表 / 单个音色</td><td>JSON（精简字段）</td></tr>
 <tr><td><code>POST /fish/models</code></td><td>同 /fish/voices（官方 API 里音色就是 model）</td><td>JSON（精简字段）</td></tr>
+<tr><td><code>POST /fish/tts/stream</code></td><td>流式语音合成</td><td>音频流（chunked）</td></tr>
+<tr><td><code>POST /fish/tts/timestamps</code></td><td>合成 + 逐词时间戳</td><td>JSON（audio_base64 + segments）</td></tr>
+<tr><td><code>POST /fish/asr</code></td><td>语音转文字</td><td>JSON（text + segments）</td></tr>
+<tr><td><code>POST /fish/voices/create</code></td><td>创建/克隆音色模型</td><td>JSON（精简音色）</td></tr>
+<tr><td><code>POST /fish/account</code></td><td>余额与套餐</td><td>JSON</td></tr>
+<tr><td><code>POST /fish/status</code></td><td>服务配置状态</td><td>JSON</td></tr>
 <tr><td><code>GET /fish/docs</code></td><td>本说明页</td><td>HTML</td></tr>
 </table>
 
@@ -612,6 +814,60 @@ curl -X POST https://feixianghs.new.cd/fish/voices \
 <p>与 /fish/voices 完全相同（官方 API 里音色本身就是 model，端点是 GET /model），
 正文参数和精简返回一致，两个地址任选其一。</p>
 
+<h2>4. 流式合成 POST /fish/tts/stream</h2>
+<p>正文参数与 /fish/tts 完全相同，音频边生成边返回（chunked 传输），长文本首包更快。
+curl 保存文件用法不变；前端可用 fetch 的 ReadableStream 边收边播。</p>
+<pre><code>curl -N -X POST https://feixianghs.new.cd/fish/tts/stream \
+  -H "Content-Type: application/json" -H "X-API-Key: 你的PROXY_API_KEY" \
+  -d '{"text": "这是一段比较长的文本，流式返回。", "latency": "low"}' \
+  --output out.mp3</code></pre>
+
+<h2>5. 合成带时间戳 POST /fish/tts/timestamps</h2>
+<p>正文参数与 /fish/tts 相同，返回 JSON：<code>format</code>、<code>duration</code>（秒）、
+<code>segments</code>（逐词起止时间，适合做字幕/口型同步）、<code>audio_base64</code>。</p>
+<pre><code>curl -X POST https://feixianghs.new.cd/fish/tts/timestamps \
+  -H "Content-Type: application/json" -H "X-API-Key: 你的PROXY_API_KEY" \
+  -d '{"text": "你好，世界"}'</code></pre>
+
+<h2>6. 语音转文字 POST /fish/asr</h2>
+<table>
+<tr><th>正文参数</th><th>类型</th><th>必填</th><th>默认</th><th>说明</th></tr>
+<tr><td><code>audio_base64</code></td><td>string</td><td>是</td><td>-</td><td>音频文件 base64（mp3/wav 等）</td></tr>
+<tr><td><code>model</code></td><td>string</td><td>否</td><td>transcribe-2-pro</td><td>识别模型</td></tr>
+<tr><td><code>language</code></td><td>string</td><td>否</td><td>自动检测</td><td>语言代码，如 zh、en</td></tr>
+<tr><td><code>include_timestamps</code></td><td>bool</td><td>否</td><td>true</td><td>是否返回分段时间戳</td></tr>
+<tr><td><code>diarize</code></td><td>bool/string</td><td>否</td><td>auto</td><td>说话人分离（Pro 模型），false 关闭</td></tr>
+<tr><td><code>num_speakers</code> / <code>min_speakers</code> / <code>max_speakers</code></td><td>int</td><td>否</td><td>-</td><td>说话人数提示（Pro 模型）</td></tr>
+<tr><td><code>tag_audio_events</code></td><td>bool</td><td>否</td><td>true</td><td>是否保留 [laughter] 等情绪标记（Pro 模型）</td></tr>
+<tr><td><code>text_format</code></td><td>string</td><td>否</td><td>written</td><td>written / spoken，数字日期的写法</td></tr>
+<tr><td><code>verbatim</code></td><td>bool</td><td>否</td><td>true</td><td>false 时去掉口头禅和重复</td></tr>
+<tr><td><code>keyterms</code></td><td>string[]</td><td>否</td><td>-</td><td>专有名词表（最多 128 个），按给定拼写输出</td></tr>
+</table>
+<p>返回 JSON：<code>text</code>、<code>duration</code>、<code>language</code>、<code>language_code</code>、
+<code>segments</code>、<code>speaker_turns</code>、<code>request_id</code>。</p>
+
+<h2>7. 创建/克隆音色 POST /fish/voices/create</h2>
+<table>
+<tr><th>正文参数</th><th>类型</th><th>必填</th><th>默认</th><th>说明</th></tr>
+<tr><td><code>title</code></td><td>string</td><td>是</td><td>-</td><td>音色名称</td></tr>
+<tr><td><code>voices_base64</code></td><td>string[]</td><td>是</td><td>-</td><td>训练音频 base64 数组，建议干净语音</td></tr>
+<tr><td><code>texts</code></td><td>string[]</td><td>否</td><td>-</td><td>每段训练音频对应的文本</td></tr>
+<tr><td><code>description</code></td><td>string</td><td>否</td><td>-</td><td>音色描述</td></tr>
+<tr><td><code>tags</code></td><td>string[]</td><td>否</td><td>-</td><td>标签</td></tr>
+<tr><td><code>visibility</code></td><td>string</td><td>否</td><td>private</td><td>private / unlist（API 创建的音色不能公开）</td></tr>
+<tr><td><code>train_mode</code></td><td>string</td><td>否</td><td>fast</td><td>训练模式，目前仅 fast</td></tr>
+<tr><td><code>enhance_audio_quality</code></td><td>bool</td><td>否</td><td>true</td><td>是否增强音频质量</td></tr>
+<tr><td><code>cover_image_base64</code></td><td>string</td><td>否</td><td>-</td><td>封面图 base64</td></tr>
+</table>
+<p>返回精简音色 JSON，其中的 <code>id</code> 之后可作 reference_id 使用；
+也可用 /fish/voices 传 <code>{"self_only": true}</code> 查自己创建的音色。</p>
+
+<h2>8. 余额与状态</h2>
+<p><code>POST /fish/account</code>：正文可传 <code>{"check_free_credit": true}</code>，
+返回 <code>credit</code> 余额、<code>has_free_credit</code> 和套餐 <code>package</code>（total/balance）。</p>
+<p><code>POST /fish/status</code>：正文传 <code>{}</code>，返回配置状态、SDK 版本、默认模型、
+预置音色名和接口列表（不含任何密钥，也不调用上游）。</p>
+
 <h2>错误返回</h2>
 <p>错误统一返回 JSON：<code>{"error": "说明"}</code>，未知参数还会带 <code>allowed</code> 列表。</p>
 <table>
@@ -642,7 +898,7 @@ class Handler(BaseHTTPRequestHandler):
                 "message": "Hello from Render!",
                 "service": "render-hello",
                 "time_utc": datetime.now(timezone.utc).isoformat(),
-                "endpoints": ["/healthz", "/visits", "/fish/docs", "POST /fish/tts", "POST /fish/voices", "POST /fish/models"],
+                "endpoints": ["/healthz", "/visits", "/fish/docs", "POST /fish/tts", "POST /fish/tts/stream", "POST /fish/tts/timestamps", "POST /fish/asr", "POST /fish/voices", "POST /fish/voices/create", "POST /fish/models", "POST /fish/account", "POST /fish/status"],
             })
         elif path == "/visits":
             try:
@@ -659,22 +915,22 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"visits": count, "database": "turso"})
         elif path in ("/fish", "/fish/docs"):
             self.send_bytes(200, "text/html; charset=utf-8", FISH_DOCS_HTML.encode("utf-8"))
-        elif path in ("/fish/tts", "/fish/voices", "/fish/models"):
+        elif path in ("/fish/tts", "/fish/tts/stream", "/fish/tts/timestamps", "/fish/asr", "/fish/voices", "/fish/voices/create", "/fish/models", "/fish/account", "/fish/status"):
             self.send_json(405, {"error": "use POST, see /fish/docs"})
         else:
             self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/fish/tts", "/fish/voices", "/fish/models"):
+        if parsed.path not in ("/fish/tts", "/fish/tts/stream", "/fish/tts/timestamps", "/fish/asr", "/fish/voices", "/fish/voices/create", "/fish/models", "/fish/account", "/fish/status"):
             self.send_json(404, {"error": "not found"})
             return
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
-        if length < 0 or length > 1024 * 1024:
-            self.send_json(400, {"error": "JSON body too large (max 1 MB)"})
+        if length < 0 or length > 25 * 1024 * 1024:
+            self.send_json(400, {"error": "JSON body too large (max 25 MB)"})
             return
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -687,14 +943,53 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self.check_fish_auth():
             return
-        if parsed.path == "/fish/tts":
-            status, content_type, data = fish_tts(params)
+        routes = {
+            "/fish/tts": fish_tts,
+            "/fish/tts/timestamps": fish_tts_timestamps,
+            "/fish/asr": fish_asr,
+            "/fish/voices": fish_voices,
+            "/fish/voices/create": fish_voice_create,
+            "/fish/models": fish_voices,
+            "/fish/account": fish_account,
+            "/fish/status": fish_status,
+        }
+        if parsed.path == "/fish/tts/stream":
+            self.stream_tts(params)
+            return
+        status, content_type, data = routes[parsed.path](params)
+        self.send_bytes(status, content_type, data)
+
+    def stream_tts(self, params):
+        """Stream synthesized audio chunk by chunk (chunked transfer)."""
+        prepared = prepare_tts(params)
+        if len(prepared) == 3:
+            status, content_type, data = prepared
             self.send_bytes(status, content_type, data)
-        else:
-            # /fish/voices and /fish/models: official voice-model list/detail,
-            # trimmed to the fields callers need.
-            status, content_type, data = fish_voices(params)
+            return
+        kwargs, fmt = prepared
+        try:
+            chunks = iter(fish_client().tts.stream(**kwargs))
+            first = next(chunks, b"")
+        except ImportError:
+            self.send_json(503, {"error": "fish-audio-sdk not installed on server"})
+            return
+        except Exception as exc:
+            status, content_type, data = _tts_error(exc)
             self.send_bytes(status, content_type, data)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", AUDIO_CONTENT_TYPES[fmt])
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_cors_headers()
+        self.end_headers()
+        try:
+            for chunk in [first, *chunks]:
+                if chunk:
+                    self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
+                    self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_OPTIONS(self):
         self.send_response(204)

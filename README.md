@@ -12,6 +12,12 @@ deployed as a separate Render service.
 - `POST /fish/tts` — Fish Audio text-to-speech proxy. Returns audio bytes.
 - `POST /fish/voices` — voice list (official `voices.list` filters: title, language, tags, self_only, sort_by, page_size, page_number) or single voice by `model_id`; response trimmed.
 - `POST /fish/models` — same trimmed voice-model list (in the official API a voice is a model).
+- `POST /fish/tts/stream` — streaming TTS (chunked), same body as /fish/tts.
+- `POST /fish/tts/timestamps` — TTS with word timestamps; JSON with audio_base64 + segments.
+- `POST /fish/asr` — speech to text; audio_base64 plus official transcribe params (default model transcribe-2-pro).
+- `POST /fish/voices/create` — create/clone a voice model from voices_base64 training audio.
+- `POST /fish/account` — credit balance and package info.
+- `POST /fish/status` — proxy configuration status (no secrets).
 
 Full usage documentation: https://feixianghs.new.cd/fish/docs
 
